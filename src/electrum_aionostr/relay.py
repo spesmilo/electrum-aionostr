@@ -106,9 +106,10 @@ class Relay:
         return True
 
     async def reconnect(self):
+        """Only called by the receive task."""
         while not await self.connect(taskgroup=None, retries=20):
             await asyncio.sleep(60*30)
-        for sub_id, sub in self.subscriptions.items():
+        for sub_id, sub in list(self.subscriptions.items()):
             self.log.debug("resubscribing to %s", sub.filters)
             await self.send(["REQ", sub_id, *sub.filters])
 
@@ -176,26 +177,28 @@ class Relay:
                 await asyncio.sleep(5)
 
     async def send(self, message):
+        """Does nothing if the connection is closed: the receive task reconnects and resubscribes."""
         try:
             await self.ws.send_str(dumps(message))
         except client_exceptions.ClientConnectionError:
-            await self.reconnect()
-            await self.ws.send_str(dumps(message))
+            pass
 
     async def add_event(self, event, check_response=False):
         if isinstance(event, Event):
             event = event.to_json_object()
         event_id = event['id']
-        if check_response:
-            self.event_adds[event_id] = asyncio.Future()
-        await self.send(["EVENT", event])
-        if check_response:
-            try:
-                response = await self.event_adds[event_id]
-            finally:
-                del self.event_adds[event_id]
-            return response[1]
-        return None
+        message = dumps(["EVENT", event])
+        # not self.send(): raises ClientConnectionError if the connection is closed
+        if not check_response:
+            await self.ws.send_str(message)
+            return None
+        self.event_adds[event_id] = asyncio.Future()
+        try:
+            await self.ws.send_str(message)
+            response = await self.event_adds[event_id]
+        finally:
+            del self.event_adds[event_id]
+        return response[1]
 
     async def subscribe(self, taskgroup, sub_id: str, *filters, queue=None):
         self.subscriptions[sub_id] = Subscription(filters=filters, queue=queue or asyncio.Queue(maxsize=50))
@@ -203,8 +206,8 @@ class Relay:
         return self.subscriptions[sub_id].queue
 
     async def unsubscribe(self, sub_id: str) -> None:
-        await self.send(["CLOSE", sub_id])
         self.subscriptions.pop(sub_id, None)
+        await self.send(["CLOSE", sub_id])
 
     async def authenticate(self, challenge:str):
         if not self.private_key:
