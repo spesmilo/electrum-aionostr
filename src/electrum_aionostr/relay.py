@@ -6,7 +6,7 @@ from typing import Optional, Iterable, Dict, List, Set, Any, TYPE_CHECKING, Asyn
 from dataclasses import dataclass
 import time
 
-from aiohttp import ClientSession, client_exceptions
+from aiohttp import ClientSession, ClientWebSocketResponse, client_exceptions
 import aiorpcx
 
 from .event import Event
@@ -25,7 +25,9 @@ if TYPE_CHECKING:
     from logging import Logger
     from ssl import SSLContext
     from aiohttp_socks import ProxyConnector
-    from aiohttp import ClientWebSocketResponse
+    from aiohttp import ClientResponse
+    from aiohttp.http import WebSocketWriter
+    from aiohttp._websocket.reader import WebSocketDataQueue
 
 # Subscription used inside Relay
 Subscription = namedtuple('Subscription', ['filters','queue'])
@@ -39,6 +41,31 @@ class ManagerSubscription:
     monitor: asyncio.Task # monitoring task
     only_stored: bool
 
+
+class WebSocket(ClientWebSocketResponse):
+    """Keeps the transport so we can abort it (aiohttp doesn't provide primitives for this)."""
+
+    def __init__(self,
+        reader: 'WebSocketDataQueue',
+        writer: 'WebSocketWriter',
+        protocol: Optional[str],
+        response: 'ClientResponse',
+        *args,
+        **kwargs,
+    ) -> None:
+        super().__init__(reader, writer, protocol, response, *args, **kwargs)
+        connection = response.connection
+        assert connection is not None and connection.transport is not None
+        self.transport = connection.transport  # type: asyncio.Transport
+
+    def abort(self) -> None:
+        # we abort the transport so the peer cannot make us leak sockets
+        try:
+            self.transport.abort()
+        except AttributeError:
+            pass  # already closed; raises before python 3.14.8 (fixed by cpython gh-156512)
+
+
 class Relay:
     """
     Interact with a relay
@@ -46,6 +73,7 @@ class Relay:
 
     DELAY_INC_MSG_PROCESSING_SLEEP = 0.005  # in seconds
     HEARTBEAT_SEC = 30  # ping interval, we reconnect if the relay doesn't answer within half of it
+    CLOSE_TIMEOUT_SEC = 2
 
     def __init__(self, url: str, origin:str = '', private_key:str='', connect_timeout: float=1.0, log=None, ssl_context=None,
                  proxy: Optional['ProxyConnector']=None):
@@ -53,7 +81,7 @@ class Relay:
         self.url = normalize_url(url)
         self.proxy = proxy
         self.client = None  # type: Optional[ClientSession]
-        self.ws = None  # type: Optional[ClientWebSocketResponse]
+        self.ws = None  # type: Optional[WebSocket]
         self.receive_task = None  # type: Optional[asyncio.Task]
         self.subscriptions = {}  # type: Dict[str, Subscription]
         self.event_adds = {}  # type: dict[str, asyncio.Future[list]]
@@ -67,7 +95,8 @@ class Relay:
     async def connect(self, taskgroup = None, retries=2):
         if not self.client:
             connector_owner = False if self.proxy is not None else True
-            self.client = ClientSession(connector=self.proxy, connector_owner=connector_owner)
+            self.client = ClientSession(
+                connector=self.proxy, connector_owner=connector_owner, ws_response_class=WebSocket)
         for i in range(retries):
             try:
                 self.ws = await asyncio.wait_for(
@@ -80,8 +109,6 @@ class Relay:
                     self.connect_timeout)
             except Exception as e:
                 self.log.debug(f"Exception on connect: {e!r}")
-                if self.ws:
-                    await self.ws.close()
                 await asyncio.sleep(i ** 2)
             except asyncio.CancelledError:
                 # the Manager might cancel the connection attempt if it takes too long, we still
@@ -107,6 +134,8 @@ class Relay:
 
     async def reconnect(self):
         """Only called by the receive task."""
+        self.ws.abort()
+        await self.ws.close()  # does not wait for the relay, as the transport is gone
         while not await self.connect(taskgroup=None, retries=20):
             await asyncio.sleep(60*30)
         for sub_id, sub in list(self.subscriptions.items()):
@@ -117,6 +146,7 @@ class Relay:
         if self.receive_task:
             self.receive_task.cancel() # fixme: this will cancel taskgroup
         if self.ws:
+            asyncio.get_running_loop().call_later(self.CLOSE_TIMEOUT_SEC, self.ws.abort)
             if taskgroup:
                 await taskgroup.spawn(self.ws.close())
             else:
