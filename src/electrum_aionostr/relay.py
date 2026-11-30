@@ -45,6 +45,7 @@ class Relay:
     """
 
     DELAY_INC_MSG_PROCESSING_SLEEP = 0.005  # in seconds
+    HEARTBEAT_SEC = 30  # ping interval, we reconnect if the relay doesn't answer within half of it
 
     def __init__(self, url: str, origin:str = '', private_key:str='', connect_timeout: float=1.0, log=None, ssl_context=None,
                  proxy: Optional['ProxyConnector']=None):
@@ -73,7 +74,8 @@ class Relay:
                     self.client.ws_connect(
                         url=self.url,
                         origin=self.origin,
-                        ssl=self.ssl_context
+                        ssl=self.ssl_context,
+                        heartbeat=self.HEARTBEAT_SEC,
                     ),
                     self.connect_timeout)
             except Exception as e:
