@@ -46,7 +46,7 @@ class DummyClientSession:
     def __init__(self):
         self.dummy_websocket = DummyWebsocket()
 
-    async def ws_connect(self, url, origin, ssl):
+    async def ws_connect(self, url, origin, ssl, heartbeat):
         _logger.debug(f"DummyClientSession ws connected")
         return self.dummy_websocket
 
