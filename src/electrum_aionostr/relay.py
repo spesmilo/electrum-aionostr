@@ -1,4 +1,5 @@
 import asyncio
+import random
 import secrets
 import logging
 from typing import Optional, Union, Iterable, Dict, List, Set, Any, Callable, NamedTuple, TYPE_CHECKING, AsyncGenerator
@@ -80,6 +81,9 @@ class Relay:
     DELAY_INC_MSG_PROCESSING_SLEEP = 0.005  # in seconds
     HEARTBEAT_SEC = 30  # ping interval, we reconnect if the relay doesn't answer within half of it
     CLOSE_TIMEOUT_SEC = 2
+    RECONNECT_DELAY_MIN_SEC = 1
+    RECONNECT_DELAY_MAX_SEC = 300
+    RECONNECT_DELAY_RESET_SEC = 60  # a connection that lasted this long resets the delay
 
     def __init__(self,
                  url: str,
@@ -101,40 +105,37 @@ class Relay:
         self.private_key = private_key
         self.origin = origin or url
         self.connected = False
+        self._connected_at = 0.0
+        self._reconnect_delay = self.RECONNECT_DELAY_MIN_SEC  # upper bound, doubles with every attempt
         self.connect_timeout = connect_timeout
         self.ssl_context = ssl_context
 
-    async def connect(self, taskgroup: Optional[aiorpcx.TaskGroup] = None, retries: int = 2) -> bool:
+    async def connect(self, taskgroup: Optional[aiorpcx.TaskGroup] = None) -> bool:
         if not self.client:
             connector_owner = False if self.proxy is not None else True
             self.client = ClientSession(
                 connector=self.proxy, connector_owner=connector_owner, ws_response_class=WebSocket)
-        for i in range(retries):
-            try:
-                self.ws = await asyncio.wait_for(
-                    self.client.ws_connect(
-                        url=self.url,
-                        origin=self.origin,
-                        ssl=self.ssl_context if self.ssl_context is not None else True,
-                        heartbeat=self.HEARTBEAT_SEC,
-                    ),
-                    self.connect_timeout)
-            except Exception as e:
-                self.log.debug(f"Exception on connect: {e!r}")
-                await asyncio.sleep(i ** 2)
-            except asyncio.CancelledError:
-                # the Manager might cancel the connection attempt if it takes too long, we still
-                # need to clean up the client
-                await self.client.close()
-                self.client = None
-                raise
-            else:
-                break
-        else:
-            self.log.info(f"Cannot connect to {self.url}")
+        try:
+            self.ws = await asyncio.wait_for(
+                self.client.ws_connect(
+                    url=self.url,
+                    origin=self.origin,
+                    ssl=self.ssl_context if self.ssl_context is not None else True,
+                    heartbeat=self.HEARTBEAT_SEC,
+                ),
+                self.connect_timeout)
+        except Exception as e:
+            self.log.info(f"Cannot connect to {self.url}: {e!r}")
             await self.client.close()
             self.client = None
             return False
+        except asyncio.CancelledError:
+            # the Manager might cancel the connection attempt if it takes too long, we still
+            # need to clean up the client
+            await self.client.close()
+            self.client = None
+            raise
+        self._connected_at = time.monotonic()
         if self.receive_task is None and taskgroup:
             self.receive_task = await taskgroup.spawn(self._receive_messages())
         elif self.receive_task is None:
@@ -149,8 +150,14 @@ class Relay:
         assert self.ws is not None
         self.ws.abort()
         await self.ws.close()  # does not wait for the relay, as the transport is gone
-        while not await self.connect(taskgroup=None, retries=20):
-            await asyncio.sleep(60*30)
+        if time.monotonic() - self._connected_at >= self.RECONNECT_DELAY_RESET_SEC:
+            self._reconnect_delay = self.RECONNECT_DELAY_MIN_SEC
+        while True:
+            # also doubles if the relay accepts us and then closes the connection again
+            self._reconnect_delay = min(2 * self._reconnect_delay, self.RECONNECT_DELAY_MAX_SEC)
+            await asyncio.sleep(random.uniform(self.RECONNECT_DELAY_MIN_SEC, self._reconnect_delay))
+            if await self.connect():
+                break
         for sub_id, sub in list(self.subscriptions.items()):
             self.log.debug("resubscribing to %s", sub.filters)
             await self.send(["REQ", sub_id, *sub.filters])
