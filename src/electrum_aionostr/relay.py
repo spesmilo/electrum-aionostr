@@ -140,8 +140,8 @@ class Relay:
             self.receive_task = await taskgroup.spawn(self._receive_messages())
         elif self.receive_task is None:
             self.receive_task = asyncio.create_task(self._receive_messages())
-        await asyncio.sleep(0.01)
-        self.connected = True
+        self.connected = True  # set before the timeout, so we don't get canceled by Manager
+        await asyncio.sleep(0.01)  # hack to give _receive_messages time to handle auth req before we send other events
         self.log.info("Connected to %s", self.url)
         return True
 
