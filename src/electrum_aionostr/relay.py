@@ -365,16 +365,10 @@ class Manager:
                         await queue.put(None)
                         return
 
-        tasks = [func(queue) for queue in queues]
-        try:
-            await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            # don't shut down the output queue, we just want to update the relays
-            return
-
-        # if all tasks naturally returned (not cancelled) we got an EOSE of each relay (only_stored).
-        await output.put(None)
-        assert only_stored
+        # a live subscription (not only_stored) only ends when it gets cancelled, also if there are no relays
+        await asyncio.gather(*(func(queue) for queue in queues))
+        if only_stored:
+            await output.put(None)  # all relays sent EOSE
 
     async def broadcast(self, relays: Iterable[Relay], func: str, *args, **kwargs) -> None:
         """ returns when all tasks completed. timeout is enforced """
