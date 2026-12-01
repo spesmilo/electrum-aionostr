@@ -383,22 +383,19 @@ class Manager:
 
     async def broadcast(self, relays: Iterable[Relay], func: str, *args, **kwargs) -> None:
         """ returns when all tasks completed. timeout is enforced """
-        results = []
-        for relay in relays:
-            coro = asyncio.wait_for(getattr(relay, func)(*args, **kwargs), timeout=self._connect_timeout)
-            results.append(await self.taskgroup.spawn(coro))
-
-        if not results:
-            return
-        self.log.debug("Waiting for %s", func)
-        done, _ = await asyncio.wait(results, return_when=asyncio.ALL_COMPLETED)
-        for task in done:
+        async def call(relay: Relay) -> None:
             try:
-                task.result()
+                await asyncio.wait_for(getattr(relay, func)(*args, **kwargs), timeout=self._connect_timeout)
             except asyncio.TimeoutError:
                 pass
             except Exception:
                 self.log.exception("Exception in broadcast task")
+
+        tasks = [await self.taskgroup.spawn(call(relay)) for relay in relays]
+        if not tasks:
+            return
+        self.log.debug("Waiting for %s", func)
+        await asyncio.wait(tasks)
 
     async def connect(self) -> None:
         async with self._connectlock:
