@@ -7,10 +7,9 @@ from dataclasses import dataclass
 import time
 
 from aiohttp import ClientSession, ClientWebSocketResponse, client_exceptions
-import aiorpcx
 
 from .event import Event
-from .util import normalize_url
+from .util import normalize_url, TaskSet
 
 loads: Callable[[str], Any]
 dumps: Callable[[Any], str]
@@ -110,7 +109,7 @@ class Relay:
         self.connect_timeout = connect_timeout
         self.ssl_context = ssl_context
 
-    async def connect(self, taskgroup: Optional[aiorpcx.TaskGroup] = None) -> bool:
+    async def connect(self, taskgroup: Optional[TaskSet] = None) -> bool:
         if not self.client:
             connector_owner = False if self.proxy is not None else True
             self.client = ClientSession(
@@ -137,7 +136,7 @@ class Relay:
             raise
         self._connected_at = time.monotonic()
         if self.receive_task is None and taskgroup:
-            self.receive_task = await taskgroup.spawn(self._receive_messages())
+            self.receive_task = taskgroup.spawn(self._receive_messages())
         elif self.receive_task is None:
             self.receive_task = asyncio.create_task(self._receive_messages())
         self.connected = True  # set before the timeout, so we don't get canceled by Manager
@@ -162,18 +161,18 @@ class Relay:
             self.log.debug("resubscribing to %s", sub.filters)
             await self.send(["REQ", sub_id, *sub.filters])
 
-    async def close(self, taskgroup: Optional[aiorpcx.TaskGroup] = None) -> None:
+    async def close(self, taskgroup: Optional[TaskSet] = None) -> None:
         if self.receive_task:
-            self.receive_task.cancel() # fixme: this will cancel taskgroup
+            self.receive_task.cancel()
         if self.ws:
             asyncio.get_running_loop().call_later(self.CLOSE_TIMEOUT_SEC, self.ws.abort)
             if taskgroup:
-                await taskgroup.spawn(self.ws.close())
+                taskgroup.spawn(self.ws.close())
             else:
                 await self.ws.close()
         if self.client:
             if taskgroup:
-                await taskgroup.spawn(self.client.close())
+                taskgroup.spawn(self.client.close())
             else:
                 await self.client.close()
         self.connected = False
@@ -255,13 +254,13 @@ class Relay:
 
     async def subscribe(
         self,
-        taskgroup: aiorpcx.TaskGroup,
+        taskgroup: TaskSet,
         sub_id: str,
         *filters: dict[str, Any],
         queue: Optional[EventQueue] = None,
     ) -> EventQueue:
         self.subscriptions[sub_id] = Subscription(filters=filters, queue=queue or asyncio.Queue(maxsize=50))
-        await taskgroup.spawn(self.send(["REQ", sub_id, *filters]))
+        taskgroup.spawn(self.send(["REQ", sub_id, *filters]))
         return self.subscriptions[sub_id].queue
 
     async def unsubscribe(self, sub_id: str) -> None:
@@ -333,7 +332,7 @@ class Manager:
         self._subscription_lock = asyncio.Lock()
         self.connected = False
         self._connectlock = asyncio.Lock()
-        self.taskgroup = aiorpcx.TaskGroup()
+        self.taskgroup = TaskSet(self.log)
 
     @property
     def private_key(self) -> Optional[str]:
@@ -388,10 +387,8 @@ class Manager:
                 await asyncio.wait_for(getattr(relay, func)(*args, **kwargs), timeout=self._connect_timeout)
             except asyncio.TimeoutError:
                 pass
-            except Exception:
-                self.log.exception("Exception in broadcast task")
 
-        tasks = [await self.taskgroup.spawn(call(relay)) for relay in relays]
+        tasks = [self.taskgroup.spawn(call(relay)) for relay in relays]
         if not tasks:
             return
         self.log.debug("Waiting for %s", func)
@@ -427,7 +424,7 @@ class Manager:
                 return
             await queue.put(result)
         for relay in self.relays:
-            await self.taskgroup.spawn(_add_event(relay))
+            self.taskgroup.spawn(_add_event(relay))
         result = await asyncio.wait_for(queue.get(), timeout=self._connect_timeout)
         return result
 
@@ -445,7 +442,7 @@ class Manager:
                 output_queue: EventQueue = asyncio.Queue()
                 seen_events: Set[bytes] = set()
                 subscription = ManagerSubscription(
-                    monitor=await self.taskgroup.spawn(
+                    monitor=self.taskgroup.spawn(
                         self.monitor_queues(
                             relay_queues,
                             output_queue,
@@ -463,7 +460,7 @@ class Manager:
                 subscription = self.subscriptions[sub_id]
                 subscription.monitor.cancel()  # stop the old monitoring task
                 output_queue = subscription.output_queue
-                subscription.monitor = await self.taskgroup.spawn(  # start a new monitoring task
+                subscription.monitor = self.taskgroup.spawn(  # start a new monitoring task
                     self.monitor_queues(
                         relay_queues,
                         output_queue,
@@ -528,13 +525,11 @@ class Manager:
                 await self.subscribe(sub_id, subscription.only_stored, *subscription.filters)
 
     async def __aenter__(self) -> 'Manager':
-        await self.taskgroup.__aenter__()
         await self.connect()
         return self
 
     async def __aexit__(self, ex_type, ex, tb) -> None:
         await self.close()
-        await self.taskgroup.__aexit__(ex_type, ex, tb)
 
     async def get_events(
         self,

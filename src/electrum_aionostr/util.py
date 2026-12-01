@@ -1,3 +1,7 @@
+import asyncio
+from logging import Logger
+from typing import Coroutine, Set
+
 from .key import PublicKey, PrivateKey, bech32
 
 NIP19_PREFIXES = ('npub', 'nsec', 'note', 'nprofile', 'nevent', 'nrelay', 'nostr:', 'naddr')
@@ -103,3 +107,35 @@ def normalize_url(url: str) -> str:
     if not stripped_url.startswith(('ws://', 'wss://')):
         stripped_url = 'wss://' + stripped_url
     return stripped_url
+
+
+class TaskSet:
+    """
+    Keeps reference to tasks so they can be canceled at once (through cancel_remaining) and don't
+    get garbage collected.
+    Tasks are independent and a failing task doesn't cancel others (unlike TaskGroup).
+    The exception of a failing task gets logged.
+    """
+
+    def __init__(self, log: Logger) -> None:
+        self._tasks = set()  # type: Set[asyncio.Task]
+        self._log = log
+
+    def spawn(self, coro: Coroutine) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+        return task
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            self._log.error(f"Exception in {task.get_coro().__qualname__}()", exc_info=exc)
+
+    async def cancel_remaining(self) -> None:
+        """Cancels the tasks that are still running, and waits until they are done."""
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
