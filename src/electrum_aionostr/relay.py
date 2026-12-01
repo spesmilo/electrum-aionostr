@@ -230,6 +230,10 @@ class Relay:
             pass
 
     async def add_event(self, event: Union[Event, dict], check_response: bool = False) -> Optional[str]:
+        """
+        check_response: wait until the relay answers with OK.
+                        Raises TimeoutError if it does not do so within connect_timeout.
+        """
         assert self.ws is not None
         if isinstance(event, Event):
             event = event.to_json_object()
@@ -241,8 +245,10 @@ class Relay:
             return None
         self.event_adds[event_id] = asyncio.Future()
         try:
-            await self.ws.send_str(message)
-            response = await self.event_adds[event_id]
+            # the relay does not have to answer, or even read our event
+            async with asyncio.timeout(self.connect_timeout):
+                await self.ws.send_str(message)
+                response = await self.event_adds[event_id]
         finally:
             del self.event_adds[event_id]
         return response[1]
